@@ -12,7 +12,8 @@ LDSCRIPT = chompi_sram.lds
 
 # Sources
 CPP_SOURCES = backing_tracks_main.cpp \
-	encoder.cpp
+	encoder.cpp \
+	../libs/libDaisy/src/hid/midi_parser.cpp
 
 # SD-card presets: FatFS + coreJSON (vendored in code/libs)
 USE_FATFS = 1

@@ -40,7 +40,28 @@ Accept ordinary RIFF/WAVE chunk ordering, padding, unknown chunks, and extended 
 - Errors fail closed for that entry. Never skip a song silently. Stop track/click/clock, preserve aux, and require explicit recovery while stopped.
 - Derive audio position, bars, click, and 24-PPQN MIDI clock from one fractional sample timebase. Do not use rounded integer beat lengths or main-loop millisecond scheduling. Do not burst stale MIDI clock ticks to catch up.
 
-MIDI output is the physical DIN port. Hold SHIFT/CHOMPI and press C# to toggle its preference; the C# LED is green when enabled and red when disabled. OFF sends one Stop for an established session, then suppresses all MIDI bytes without stopping audio or internal timing. ON during playback waits for the next bar downbeat and sends Start before phase-aligned Clock; this restarts a receiver rather than seeking it to the backing arrangement position. Receivers must support Start, Stop, and Continue. Continue phase does not promise arrangement-position seeking on every receiver. USB MIDI, MIDI input control, Song Position Pointer, tap tempo, and count-in are out of scope.
+MIDI output is the physical DIN port. Hold SHIFT/CHOMPI and press C# to toggle its preference; the C# LED is green when enabled and red when disabled. OFF sends one Stop for an established session, then suppresses all MIDI bytes without stopping audio or internal timing. ON during playback waits for the next bar downbeat and sends Start before phase-aligned Clock; this restarts a receiver rather than seeking it to the backing arrangement position. Receivers must support Start, Stop, and Continue. Continue phase does not promise arrangement-position seeking on every receiver. USB MIDI musical input control, Song Position Pointer, tap tempo, and count-in are out of scope. The external USB MIDI connection also carries the local web editor's bounded SysEx protocol; editor writes are stopped-only.
+
+## Web set editor
+
+The static client in `web/` uses Web MIDI with SysEx permission over the
+existing external USB MIDI connection. Protocol version 1 uses 128-byte-bounded
+SysEx frames, 7-bit sequence IDs, CRC-7 framing integrity, 80-byte acknowledged
+set chunks, a single expiring editor session, and CRC-32 set revisions. Device
+commands are restricted to identification/status, set reads, WAV listing,
+staged set validation/commit, and cancellation; they do not expose arbitrary
+FatFS access. File listing is limited to direct `.wav` files in `TRACKS/`.
+
+The device accepts set writes and WAV uploads only while fully stopped,
+rechecks the on-card revision before set commit, parses the candidate and
+preflights every referenced WAV before persistence, and activates the new RAM
+set only after persistence succeeds. WAV uploads are streamed to a temporary
+file under `TRACKS/`, checksum-verified, parsed, and promoted without replacing
+an existing file. Uploads are capped at 64 MiB and are not selectable until
+validation and rename succeed. The browser retains drafts locally and requires
+an explicit action to resolve stale revisions. SysEx throughput, real-device
+recovery, MIDI coexistence, and playback timing remain hardware acceptance
+items; see [the web editor guide](web-editor.md).
 
 ## Controls
 

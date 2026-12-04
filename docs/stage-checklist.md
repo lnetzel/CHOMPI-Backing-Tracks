@@ -2,6 +2,12 @@
 
 ## Before the set
 
+- Build and install the firmware containing the web editor protocol, then open the HTTPS editor in a desktop Chromium browser and grant SysEx permission. Verify automatic plug/unplug discovery, manual port fallback, idle-session refresh, busy reporting, set reads, and WAV listing.
+- With the transport fully stopped, edit/add/remove/reorder entries, validate fields and WAV preflight, apply a set, and confirm entry 1 is selected without autoplay. Verify playback is never stopped by an editor request.
+- Change the set on the SD card between read and apply; confirm the browser retains the draft and requires reload or explicit overwrite resolution.
+- Disconnect during a draft, remove the card during validation/commit, and inject storage/rename failures. Preserve and inspect `set.json.BAK`; verify the UI reports uncertain commits and never claims an unverified activation.
+- Verify SysEx replies do not regress USB or DIN MIDI, transport timing, audio underrun, or watchdog behavior. Measure under active playback and SD/LED load.
+- Measure WAV upload throughput on real cards. Verify cancellation, disconnect, card-full, invalid WAV, stale temporary cleanup, no-overwrite behavior, CRC mismatch, and safe promotion; do not claim practical large-file performance until measured.
 - Prepare mono/stereo 48 kHz, signed 16-bit PCM WAV files; keep external backups.
 - Validate every entry in `BACKING-TRACKS/set.json`, including BPM, meter, first-downbeat offset, and advance mode.
 - Verify SHIFT+D# cycles wait/auto/loop with red/blue/yellow feedback while stopped, persists only the selected entry's `advance` value, and loops the full entry at EOF.

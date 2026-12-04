@@ -9,6 +9,7 @@
 #include "BackingBpmEditor.h"
 #include "BackingSettings.h"
 #include "BackingWav.h"
+#include "BackingEditorProtocol.h"
 #include "diskio.h"
 #include "fatfs.h"
 #include "util/sd_diskio.h"
@@ -37,7 +38,10 @@ static BackingClick metronome_click;
 static FIL set_file;
 static FIL wave_file;
 static FIL settings_file;
+static FIL editor_upload_file;
+static BackingSet editor_candidate_set;
 static char set_json[kBackingMaxSetBytes + 1];
+static char editor_candidate_json[kBackingMaxSetBytes + 1];
 static char settings_bytes[kBackingSettingsMaxBytes + 1];
 static char settings_verify_bytes[kBackingSettingsMaxBytes + 1];
 static const char kBackingDirectory[] = "BACKING-TRACKS/";
@@ -118,6 +122,10 @@ static std::atomic<bool> settings_dirty{false};
 static std::atomic<bool> settings_missing{true};
 static std::atomic<bool> settings_error{false};
 static std::atomic<bool> settings_saving{false};
+static std::atomic<bool> editor_transaction_active{false};
+static std::atomic<bool> editor_upload_active{false};
+static std::atomic<bool> editor_committing{false};
+static std::atomic<uint32_t> audio_set_readers{0};
 static std::atomic<uint32_t> settings_revision{0};
 static std::atomic<uint32_t> settings_changed_at{0};
 static uint8_t level_steps[5] = {16, 16, 0, 16, 16};
@@ -128,6 +136,7 @@ static std::atomic<uint32_t> beat_at{0};
 static std::atomic<bool> beat_downbeat{false};
 static std::atomic<bool> beat_seen{false};
 static uint32_t settings_generation = 0;
+static uint32_t active_set_revision = 0;
 static int active_settings_slot = -1;
 static std::atomic<uint8_t> active_page{0};
 static bool previous_play = false;
@@ -143,6 +152,37 @@ static uint64_t resume_phase = 0;
 static uint32_t handled_bpm_ack_revision = 0;
 static volatile uint32_t audio_ticks = 0;
 static bool wave_open = false;
+static bool editor_session_active = false;
+static bool editor_candidate_valid = false;
+static uint16_t editor_session_id = 0;
+static uint32_t editor_last_activity = 0;
+static uint32_t editor_base_revision = 0;
+static size_t editor_expected_length = 0;
+static size_t editor_received_length = 0;
+static uint8_t editor_tx_buffer[kBackingEditorMaxFrameBytes + 2];
+static size_t editor_tx_length = 0;
+static bool editor_tx_pending = false;
+static std::atomic_flag usb_midi_tx_lock = ATOMIC_FLAG_INIT;
+static constexpr size_t kEditorTrackListLimit = 512;
+static constexpr size_t kEditorDirectoryEntryLimit = 4096;
+static constexpr size_t kEditorUploadNameMax = 100;
+static constexpr size_t kEditorUploadChunkBytes = 96;
+static constexpr uint32_t kEditorMaxUploadBytes = 64u * 1024u * 1024u;
+static const char kEditorUploadTemporary[]
+    = "BACKING-TRACKS/TRACKS/CHOMPI-UPLOAD.TMP";
+static char DSY_SDRAM_BSS
+    editor_track_paths[kEditorTrackListLimit][kBackingMaxPath + 1];
+static size_t editor_track_count = 0;
+static bool editor_track_cache_valid = false;
+static bool editor_track_cache_overflow = false;
+static bool editor_upload_file_open = false;
+static uint32_t editor_upload_expected_size = 0;
+static uint32_t editor_upload_expected_crc = 0;
+static uint32_t editor_upload_received = 0;
+static char editor_upload_path[kBackingMaxPath + sizeof(kBackingDirectory)];
+static uint8_t editor_upload_bytes[kEditorUploadChunkBytes];
+
+static bool EditorCancelUpload(bool remove_temporary);
 static bool wave_eof = false;
 static uint32_t wave_frames_read = 0;
 static uint32_t wave_file_bytes = 0;
@@ -178,7 +218,13 @@ static int SelectedSongIndex()
 
 static bool SendUsbMidiByte(uint8_t byte)
 {
+    if(usb_midi_tx_lock.test_and_set(std::memory_order_acquire))
+    {
+        midi_error.store(true, std::memory_order_release);
+        return true;
+    }
     usb_midi.SendMessage(&byte, 1);
+    usb_midi_tx_lock.clear(std::memory_order_release);
     return true;
 }
 
@@ -241,6 +287,8 @@ static bool AdvanceEditPending()
 
 static void SyncMidiEntry()
 {
+    if(editor_committing.load(std::memory_order_acquire))
+        return;
     const uint32_t publication
         = midi_entry_publication.load(std::memory_order_acquire);
     if(publication == applied_midi_entry_publication)
@@ -319,6 +367,8 @@ static bool LoadSetFromCard()
        && f_rename("BACKING-TRACKS/set.json.BAK",
                    "BACKING-TRACKS/set.json") != FR_OK)
         return false;
+    active_set_revision = BackingEditorCrc32(
+        reinterpret_cast<const uint8_t *>(set_json), bytes_read);
     return true;
 }
 
@@ -329,21 +379,30 @@ enum class SetSaveResult : uint8_t
     CommitUncertain
 };
 
-static SetSaveResult SaveSetJson()
+static SetSaveResult SaveSetJson(const char *data, size_t data_length)
 {
     static const char temporary[] = "BACKING-TRACKS/set.json.TMP";
     static const char destination[] = "BACKING-TRACKS/set.json";
     static const char backup[] = "BACKING-TRACKS/set.json.BAK";
-    if(set_json_length == 0 || set_json_length > kBackingMaxSetBytes)
+    if(data == NULL || data_length == 0 || data_length > kBackingMaxSetBytes)
+        return SetSaveResult::FailedUnchanged;
+
+    const FRESULT backup_open = f_open(&set_file, backup, FA_READ);
+    if(backup_open == FR_OK)
+    {
+        f_close(&set_file);
+        return SetSaveResult::FailedUnchanged;
+    }
+    if(backup_open != FR_NO_FILE)
         return SetSaveResult::FailedUnchanged;
 
     UINT bytes_written = 0;
     if(f_open(&set_file, temporary, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
         return SetSaveResult::FailedUnchanged;
-    bool success = f_write(&set_file, set_json,
-                           static_cast<UINT>(set_json_length), &bytes_written)
+    bool success = f_write(&set_file, data,
+                           static_cast<UINT>(data_length), &bytes_written)
                        == FR_OK
-                   && bytes_written == set_json_length
+                   && bytes_written == data_length
                    && f_sync(&set_file) == FR_OK;
     if(f_close(&set_file) != FR_OK)
         success = false;
@@ -351,17 +410,17 @@ static SetSaveResult SaveSetJson()
         return SetSaveResult::FailedUnchanged;
 
     const FSIZE_t verify_size = f_size(&set_file);
-    success = verify_size == set_json_length;
+    success = verify_size == data_length;
     size_t verified_bytes = 0;
-    while(success && verified_bytes < set_json_length)
+    while(success && verified_bytes < data_length)
     {
-        const size_t remaining = set_json_length - verified_bytes;
+        const size_t remaining = data_length - verified_bytes;
         const UINT chunk = static_cast<UINT>(
             remaining < sizeof(read_buffer) ? remaining : sizeof(read_buffer));
         UINT bytes_read = 0;
         success = f_read(&set_file, read_buffer, chunk, &bytes_read) == FR_OK
                   && bytes_read == chunk
-                  && memcmp(read_buffer, set_json + verified_bytes, chunk) == 0;
+                  && memcmp(read_buffer, data + verified_bytes, chunk) == 0;
         verified_bytes += success ? bytes_read : 0;
     }
     if(f_close(&set_file) != FR_OK)
@@ -369,8 +428,14 @@ static SetSaveResult SaveSetJson()
     if(!success)
         return SetSaveResult::FailedUnchanged;
 
-    const FRESULT remove_backup = f_unlink(backup);
-    if(remove_backup != FR_OK && remove_backup != FR_NO_FILE)
+    const FRESULT destination_open = f_open(&set_file, destination, FA_READ);
+    if(destination_open == FR_NO_FILE)
+        return f_rename(temporary, destination) == FR_OK
+                   ? SetSaveResult::Success
+                   : SetSaveResult::FailedUnchanged;
+    if(destination_open != FR_OK)
+        return SetSaveResult::FailedUnchanged;
+    if(f_close(&set_file) != FR_OK)
         return SetSaveResult::FailedUnchanged;
     if(f_rename(destination, backup) != FR_OK)
         return SetSaveResult::CommitUncertain;
@@ -448,6 +513,9 @@ static void ServiceCardPresence()
                                                     std::memory_order_acq_rel);
     if(was_present && !present)
     {
+        editor_track_cache_valid = false;
+        if(!EditorCancelUpload(false))
+            storage_error.store(true, std::memory_order_release);
         set_valid.store(false, std::memory_order_release);
         bpm_set_generation.fetch_add(1, std::memory_order_acq_rel);
         storage_error.store(true, std::memory_order_release);
@@ -456,6 +524,7 @@ static void ServiceCardPresence()
     }
     else if(!was_present && present)
     {
+        editor_track_cache_valid = false;
         set_valid.store(false, std::memory_order_release);
         bpm_set_generation.fetch_add(1, std::memory_order_acq_rel);
         storage_error.store(true, std::memory_order_release);
@@ -463,6 +532,7 @@ static void ServiceCardPresence()
 }
 
 static bool PreflightSet();
+static bool PreflightSet(const BackingSet &candidate);
 
 static void ServiceSetReload()
 {
@@ -517,12 +587,15 @@ static void ServiceAdvanceEdit()
         const bool rewritten = RewriteBackingAdvance(
             set_json, set_json_length, static_cast<size_t>(song), advance);
         const SetSaveResult save_result
-            = rewritten ? SaveSetJson() : SetSaveResult::FailedUnchanged;
+            = rewritten ? SaveSetJson(set_json, set_json_length)
+                        : SetSaveResult::FailedUnchanged;
         if(save_result == SetSaveResult::Success)
         {
             __disable_irq();
             backing_set.songs[song].advance = advance;
             __enable_irq();
+            active_set_revision = BackingEditorCrc32(
+                reinterpret_cast<const uint8_t *>(set_json), set_json_length);
         }
         else
         {
@@ -647,7 +720,8 @@ static void ServiceBpmEdit()
     const bool rewritten = RewriteBackingBpm(
         set_json, sizeof(set_json), set_json_length, song, requested, &backup);
     const SetSaveResult save_result
-        = rewritten ? SaveSetJson() : SetSaveResult::FailedUnchanged;
+        = rewritten ? SaveSetJson(set_json, set_json_length)
+                    : SetSaveResult::FailedUnchanged;
     const bool success = save_result == SetSaveResult::Success
                          && !SD_IsQuarantined();
     bool uncertain = save_result == SetSaveResult::CommitUncertain
@@ -657,6 +731,8 @@ static void ServiceBpmEdit()
         __disable_irq();
         backing_set.songs[song].bpm_hundredths = requested;
         __enable_irq();
+        active_set_revision = BackingEditorCrc32(
+            reinterpret_cast<const uint8_t *>(set_json), set_json_length);
     }
     else
     {
@@ -750,6 +826,7 @@ static bool SaveSettings()
 static void ServiceSettings()
 {
     if(!settings_dirty.load(std::memory_order_acquire)
+       || editor_upload_active.load(std::memory_order_acquire)
        || transport.GetState() != BackingTransport::State::Stopped
        || disk_status(0) != RES_OK)
         return;
@@ -812,12 +889,12 @@ static bool OpenSelectedWave()
     return true;
 }
 
-static bool PreflightSet()
+static bool PreflightSet(const BackingSet &candidate)
 {
-    for(size_t index = 0; index < backing_set.count; ++index)
+    for(size_t index = 0; index < candidate.count; ++index)
     {
         failed_song.store(static_cast<int>(index), std::memory_order_release);
-        if(!ResolveWavePath(backing_set.songs[index].file)
+        if(!ResolveWavePath(candidate.songs[index].file)
            || f_open(&wave_file, wave_path, FA_READ) != FR_OK)
             return false;
         const FSIZE_t size = f_size(&wave_file);
@@ -826,13 +903,1213 @@ static bool PreflightSet()
             = size <= UINT32_MAX
               && ParseBackingWav(
                   ReadWaveAt, &wave_file, static_cast<uint32_t>(size),
-                  backing_set.songs[index].first_downbeat_ms, info);
+                  candidate.songs[index].first_downbeat_ms, info);
         f_close(&wave_file);
         if(!valid)
             return false;
     }
     failed_song.store(-1, std::memory_order_release);
-    return backing_set.count != 0;
+    return candidate.count != 0;
+}
+
+static bool PreflightSet()
+{
+    return PreflightSet(backing_set);
+}
+
+static bool EditorCurrentSetInfo(uint32_t &revision, uint32_t &length)
+{
+    revision = 0;
+    length = 0;
+    if(disk_status(0) != RES_OK)
+        return false;
+    const FRESULT opened
+        = f_open(&set_file, "BACKING-TRACKS/set.json", FA_READ);
+    if(opened == FR_NO_FILE)
+        return true;
+    if(opened != FR_OK)
+        return false;
+
+    const FSIZE_t file_size = f_size(&set_file);
+    if(file_size > 0x1fffffu)
+    {
+        f_close(&set_file);
+        return false;
+    }
+
+    uint32_t crc = 0xffffffffu;
+    size_t remaining = static_cast<size_t>(file_size);
+    while(remaining > 0)
+    {
+        const UINT chunk = static_cast<UINT>(
+            remaining < sizeof(read_buffer) ? remaining : sizeof(read_buffer));
+        UINT bytes_read = 0;
+        if(f_read(&set_file, read_buffer, chunk, &bytes_read) != FR_OK
+           || bytes_read != chunk)
+        {
+            f_close(&set_file);
+            return false;
+        }
+        const uint8_t *bytes
+            = reinterpret_cast<const uint8_t *>(read_buffer);
+        for(UINT i = 0; i < bytes_read; ++i)
+        {
+            crc ^= bytes[i];
+            for(uint8_t bit = 0; bit < 8; ++bit)
+                crc = (crc & 1u) != 0
+                          ? (crc >> 1u) ^ 0xedb88320u
+                          : crc >> 1u;
+        }
+        remaining -= bytes_read;
+    }
+    if(f_close(&set_file) != FR_OK)
+        return false;
+    revision = ~crc;
+    length = static_cast<uint32_t>(file_size);
+    return true;
+}
+
+static bool EditorParseCurrentSet(uint32_t length)
+{
+    if(length == 0 || length > kBackingMaxSetBytes
+       || editor_transaction_active.load(std::memory_order_acquire)
+       || f_open(&set_file, "BACKING-TRACKS/set.json", FA_READ) != FR_OK)
+        return false;
+    const FSIZE_t file_size = f_size(&set_file);
+    UINT bytes_read = 0;
+    const bool read_ok
+        = file_size == length
+          && f_read(&set_file, editor_candidate_json, length, &bytes_read)
+                 == FR_OK
+          && bytes_read == length;
+    const bool close_ok = f_close(&set_file) == FR_OK;
+    if(!read_ok || !close_ok)
+        return false;
+    editor_candidate_json[length] = '\0';
+    return ParseBackingSet(editor_candidate_json, length,
+                           editor_candidate_set);
+}
+
+static bool EditorBackupPresent()
+{
+    const FRESULT opened
+        = f_open(&set_file, "BACKING-TRACKS/set.json.BAK", FA_READ);
+    if(opened != FR_OK)
+        return false;
+    return f_close(&set_file) == FR_OK;
+}
+
+static bool EditorIsWaveName(const char *name, size_t length);
+
+static bool EditorUploadIsSafeName(const char *name, size_t length)
+{
+    if(length < 5 || length > kEditorUploadNameMax
+       || !EditorIsWaveName(name, length))
+        return false;
+    return length + sizeof("TRACKS/") - 1 <= kBackingMaxPath;
+}
+
+static bool EditorEnsureTrackDirectory()
+{
+    DIR directory = {};
+    FRESULT result = f_opendir(&directory, "BACKING-TRACKS/TRACKS");
+    if(result == FR_OK)
+        return f_closedir(&directory) == FR_OK;
+    if(result != FR_NO_PATH && result != FR_NO_FILE)
+        return false;
+
+    result = f_mkdir("BACKING-TRACKS");
+    if(result != FR_OK && result != FR_EXIST)
+        return false;
+    result = f_mkdir("BACKING-TRACKS/TRACKS");
+    return result == FR_OK || result == FR_EXIST;
+}
+
+static bool EditorCancelUpload(bool remove_temporary)
+{
+    bool success = true;
+    if(editor_upload_file_open)
+    {
+        if(f_close(&editor_upload_file) != FR_OK)
+            success = false;
+        editor_upload_file_open = false;
+    }
+    editor_upload_active.store(false, std::memory_order_release);
+    editor_upload_expected_size = 0;
+    editor_upload_expected_crc = 0;
+    editor_upload_received = 0;
+    editor_upload_path[0] = '\0';
+    if(remove_temporary && disk_status(0) == RES_OK)
+    {
+        const FRESULT result = f_unlink(kEditorUploadTemporary);
+        if(result != FR_OK && result != FR_NO_FILE)
+            success = false;
+    }
+    if(!success)
+        storage_error.store(true, std::memory_order_release);
+    return success;
+}
+
+static void EditorCrc32Update(uint32_t &crc,
+                              const uint8_t *bytes,
+                              size_t length)
+{
+    for(size_t i = 0; i < length; ++i)
+    {
+        crc ^= bytes[i];
+        for(uint8_t bit = 0; bit < 8; ++bit)
+            crc = (crc & 1u) != 0
+                      ? (crc >> 1u) ^ 0xedb88320u
+                      : crc >> 1u;
+    }
+}
+
+static bool EditorCheckFinalFileExists(const char *path, bool &exists)
+{
+    exists = false;
+    const FRESULT opened = f_open(&set_file, path, FA_READ);
+    if(opened == FR_NO_FILE)
+        return true;
+    if(opened != FR_OK)
+        return false;
+    exists = true;
+    return f_close(&set_file) == FR_OK;
+}
+
+static BackingEditorResult EditorFinishUpload(uint8_t &detail)
+{
+    detail = 0;
+    if(!editor_upload_active.load(std::memory_order_acquire)
+       || editor_upload_received != editor_upload_expected_size)
+        return BackingEditorResult::Invalid;
+    if(transport.GetState() != BackingTransport::State::Stopped
+       || close_file_request.load(std::memory_order_acquire) || wave_open
+       || disk_status(0) != RES_OK)
+        return BackingEditorResult::Busy;
+
+    const bool synced = f_sync(&editor_upload_file) == FR_OK;
+    const bool closed = f_close(&editor_upload_file) == FR_OK;
+    editor_upload_file_open = false;
+    if(!synced || !closed)
+    {
+        EditorCancelUpload(true);
+        return BackingEditorResult::UploadError;
+    }
+    if(f_open(&editor_upload_file, kEditorUploadTemporary, FA_READ) != FR_OK)
+    {
+        EditorCancelUpload(true);
+        return BackingEditorResult::UploadError;
+    }
+    editor_upload_file_open = true;
+    if(f_size(&editor_upload_file) != editor_upload_expected_size)
+    {
+        EditorCancelUpload(true);
+        return BackingEditorResult::UploadError;
+    }
+
+    uint32_t crc = 0xffffffffu;
+    size_t remaining = editor_upload_expected_size;
+    while(remaining > 0)
+    {
+        const UINT chunk = static_cast<UINT>(
+            remaining < sizeof(read_buffer) ? remaining : sizeof(read_buffer));
+        UINT bytes_read = 0;
+        if(f_read(&editor_upload_file, read_buffer, chunk, &bytes_read) != FR_OK
+           || bytes_read != chunk)
+        {
+            EditorCancelUpload(true);
+            return BackingEditorResult::UploadError;
+        }
+        EditorCrc32Update(
+            crc, reinterpret_cast<const uint8_t *>(read_buffer), bytes_read);
+        remaining -= bytes_read;
+    }
+    if((~crc) != editor_upload_expected_crc)
+    {
+        detail = 127;
+        EditorCancelUpload(true);
+        return BackingEditorResult::UploadError;
+    }
+
+    BackingWavInfo info = {};
+    if(!ParseBackingWav(ReadWaveAt, &editor_upload_file,
+                        editor_upload_expected_size, 0, info))
+    {
+        detail = 127;
+        EditorCancelUpload(true);
+        return BackingEditorResult::Invalid;
+    }
+    if(f_close(&editor_upload_file) != FR_OK)
+    {
+        editor_upload_file_open = false;
+        EditorCancelUpload(true);
+        return BackingEditorResult::UploadError;
+    }
+    editor_upload_file_open = false;
+
+    bool exists = false;
+    if(!EditorCheckFinalFileExists(editor_upload_path, exists))
+    {
+        EditorCancelUpload(true);
+        return BackingEditorResult::UploadError;
+    }
+    if(exists)
+    {
+        EditorCancelUpload(true);
+        return BackingEditorResult::FileExists;
+    }
+    if(f_rename(kEditorUploadTemporary, editor_upload_path) != FR_OK)
+    {
+        EditorCancelUpload(true);
+        return BackingEditorResult::UploadError;
+    }
+    EditorCancelUpload(false);
+    return BackingEditorResult::Ok;
+}
+
+static bool EditorQueueResponse(const BackingEditorFrame &request,
+                               BackingEditorResult result,
+                               const uint8_t *payload,
+                               size_t payload_length)
+{
+    if(editor_tx_pending || payload_length + 1 > kBackingEditorMaxPayload
+       || (payload_length != 0 && payload == NULL))
+        return false;
+
+    uint8_t response_payload[kBackingEditorMaxPayload];
+    response_payload[0] = static_cast<uint8_t>(result);
+    for(size_t i = 0; i < payload_length; ++i)
+        response_payload[i + 1] = payload[i];
+    size_t frame_length = 0;
+    if(!EncodeBackingEditorFrame(
+           request.command | kBackingEditorResponseBit, request.sequence,
+           response_payload, payload_length + 1, editor_tx_buffer + 1,
+           kBackingEditorMaxFrameBytes, frame_length))
+        return false;
+    editor_tx_buffer[0] = 0xf0;
+    editor_tx_buffer[frame_length + 1] = 0xf7;
+    editor_tx_length = frame_length + 2;
+    editor_tx_pending = true;
+    return true;
+}
+
+static bool EditorReadToken(const BackingEditorFrame &request,
+                            uint16_t &token)
+{
+    if(request.payload_length < 2)
+        return false;
+    size_t offset = 0;
+    uint32_t value = 0;
+    if(!BackingEditorRead7(request.payload, request.payload_length, offset,
+                           value, 2))
+        return false;
+    token = static_cast<uint16_t>(value);
+    return editor_session_active && token == editor_session_id
+           && System::GetNow() - editor_last_activity < 30000u;
+}
+
+static bool EditorIsSafeFileName(const char *name, size_t length)
+{
+    if(name == NULL || length == 0
+       || (length == 1 && name[0] == '.')
+       || (length == 2 && name[0] == '.' && name[1] == '.')
+       || name[length - 1] == '.' || name[length - 1] == ' ')
+        return false;
+    for(size_t i = 0; i < length; ++i)
+    {
+        const unsigned char ch = static_cast<unsigned char>(name[i]);
+        if(ch < 0x20 || ch > 0x7e || ch == '/' || ch == '\\' || ch == ':'
+           || ch == '"' || ch == '*' || ch == '?' || ch == '<' || ch == '>'
+           || ch == '|')
+            return false;
+    }
+    return true;
+}
+
+static bool EditorIsWaveName(const char *name, size_t length)
+{
+    if(length < 5 || !EditorIsSafeFileName(name, length))
+        return false;
+    const size_t extension = length - 4;
+    if(name[extension] != '.'
+       || (name[extension + 1] != 'w' && name[extension + 1] != 'W')
+       || (name[extension + 2] != 'a' && name[extension + 2] != 'A')
+       || (name[extension + 3] != 'v' && name[extension + 3] != 'V'))
+        return false;
+    return true;
+}
+
+static bool EditorScanTrackDirectory(const char *disk_path,
+                                     const char *relative_directory,
+                                     size_t relative_length,
+                                     size_t depth,
+                                     size_t &scanned)
+{
+    DIR directory = {};
+    FRESULT result = f_opendir(&directory, disk_path);
+    if(result == FR_NO_PATH || result == FR_NO_FILE)
+        return true;
+    if(result != FR_OK)
+        return false;
+
+    bool reached_end = false;
+    for(; scanned < kEditorDirectoryEntryLimit; )
+    {
+        FILINFO info = {};
+        result = f_readdir(&directory, &info);
+        if(result != FR_OK)
+            break;
+        if(info.fname[0] == '\0')
+        {
+            reached_end = true;
+            break;
+        }
+        ++scanned;
+        const size_t name_length = strlen(info.fname);
+        if((info.fattrib & AM_DIR) != 0)
+        {
+            if(!EditorIsSafeFileName(info.fname, name_length))
+                continue;
+            if(depth >= 8)
+            {
+                editor_track_cache_overflow = true;
+                result = FR_INVALID_PARAMETER;
+                break;
+            }
+            const size_t child_relative_length
+                = relative_length + name_length + 1;
+            const size_t disk_length = strlen(disk_path);
+            if(child_relative_length >= kBackingMaxPath
+               || disk_length + name_length + 2
+                      >= kBackingMaxPath + sizeof(kBackingDirectory))
+                continue;
+            char child_relative[kBackingMaxPath + 1] = {};
+            char child_disk[kBackingMaxPath + sizeof(kBackingDirectory)] = {};
+            memcpy(child_relative, relative_directory, relative_length);
+            memcpy(child_relative + relative_length, info.fname, name_length);
+            child_relative[relative_length + name_length] = '/';
+            memcpy(child_disk, disk_path, disk_length);
+            child_disk[disk_length] = '/';
+            memcpy(child_disk + disk_length + 1, info.fname, name_length);
+            if(!EditorScanTrackDirectory(child_disk, child_relative,
+                                         child_relative_length, depth + 1,
+                                         scanned))
+            {
+                result = FR_INVALID_PARAMETER;
+                break;
+            }
+            continue;
+        }
+        if(!EditorIsWaveName(info.fname, name_length))
+            continue;
+        const size_t path_length = relative_length + name_length;
+        if(path_length > kBackingMaxPath)
+            continue;
+        if(editor_track_count >= kEditorTrackListLimit)
+        {
+            editor_track_cache_overflow = true;
+            result = FR_INVALID_PARAMETER;
+            break;
+        }
+        char *path = editor_track_paths[editor_track_count];
+        memcpy(path, relative_directory, relative_length);
+        memcpy(path + relative_length, info.fname, name_length);
+        path[path_length] = '\0';
+        ++editor_track_count;
+    }
+    if(result == FR_OK && !reached_end
+       && scanned >= kEditorDirectoryEntryLimit)
+    {
+        editor_track_cache_overflow = true;
+        result = FR_INVALID_PARAMETER;
+    }
+    const FRESULT closed = f_closedir(&directory);
+    return result == FR_OK && closed == FR_OK && reached_end;
+}
+
+static bool EditorBuildTrackCache()
+{
+    editor_track_cache_overflow = false;
+    editor_track_count = 0;
+    static const char disk_root[] = "BACKING-TRACKS/TRACKS";
+    static const char relative_root[] = "TRACKS/";
+    size_t scanned = 0;
+    editor_track_cache_valid
+        = EditorScanTrackDirectory(disk_root, relative_root,
+                                   sizeof(relative_root) - 1, 0, scanned)
+          && !editor_track_cache_overflow;
+    return editor_track_cache_valid;
+}
+
+static bool EditorTrackAtIndex(uint32_t wanted,
+                               uint32_t &count,
+                               char *path,
+                               uint8_t &path_length)
+{
+    if(!editor_track_cache_valid && !EditorBuildTrackCache())
+        return false;
+    count = static_cast<uint32_t>(editor_track_count);
+    path_length = 0;
+    if(wanted >= editor_track_count)
+        return true;
+    const size_t length = strlen(editor_track_paths[wanted]);
+    memcpy(path, editor_track_paths[wanted], length + 1);
+    path_length = static_cast<uint8_t>(length);
+    return true;
+}
+
+static uint8_t EditorTransportState()
+{
+    switch(transport.GetState())
+    {
+        case BackingTransport::State::Stopped: return 0;
+        case BackingTransport::State::Playing: return 1;
+        case BackingTransport::State::Paused: return 2;
+        case BackingTransport::State::Loading:
+        case BackingTransport::State::Ready: return 3;
+        case BackingTransport::State::PendingResume: return 4;
+        case BackingTransport::State::Error: return 5;
+    }
+    return 5;
+}
+
+static bool EditorStorageBusy()
+{
+    return transport.GetState() != BackingTransport::State::Stopped
+           || close_file_request.load(std::memory_order_acquire) || wave_open
+           || reload_set_request.load(std::memory_order_acquire)
+           || editor_upload_active.load(std::memory_order_acquire)
+           || AdvanceEditPending()
+           || settings_dirty.load(std::memory_order_acquire)
+           || settings_saving.load(std::memory_order_acquire)
+           || bpm_request_revision.load(std::memory_order_acquire)
+                  != bpm_ack_revision.load(std::memory_order_acquire)
+           || bpm_editor.Active();
+}
+
+class EditorCommitGuard
+{
+  public:
+    ~EditorCommitGuard() { Release(); }
+
+    bool Acquire()
+    {
+        bool expected = false;
+        if(!editor_committing.compare_exchange_strong(
+               expected, true, std::memory_order_acq_rel,
+               std::memory_order_acquire))
+            return false;
+        locked_ = true;
+        while(audio_set_readers.load(std::memory_order_acquire) != 0)
+            System::DelayUs(10);
+        if(EditorStorageBusy() || disk_status(0) != RES_OK)
+        {
+            Release();
+            return false;
+        }
+        return true;
+    }
+
+    void Release()
+    {
+        if(locked_)
+        {
+            editor_committing.store(false, std::memory_order_release);
+            locked_ = false;
+        }
+    }
+
+  private:
+    bool locked_ = false;
+};
+
+static void EditorCancelTransaction()
+{
+    editor_candidate_valid = false;
+    editor_expected_length = 0;
+    editor_received_length = 0;
+    editor_candidate_json[0] = '\0';
+    editor_transaction_active.store(false, std::memory_order_release);
+}
+
+static void EditorHandleRequest(const BackingEditorFrame &request)
+{
+    uint8_t response[112] = {};
+    size_t response_length = 0;
+    uint32_t revision = 0;
+    uint32_t set_length = 0;
+    if(request.command == static_cast<uint8_t>(BackingEditorCommand::Hello))
+    {
+        if(request.payload_length != 0
+           || (editor_session_active
+               && System::GetNow() - editor_last_activity < 30000u))
+        {
+            EditorQueueResponse(request, BackingEditorResult::Busy, NULL, 0);
+            return;
+        }
+        EditorCancelTransaction();
+        editor_track_cache_valid = false;
+        editor_session_id = static_cast<uint16_t>(
+            (System::GetNow() ^ active_set_revision ^ 0x2d31u) & 0x3fffu);
+        if(editor_session_id == 0)
+            editor_session_id = 1;
+        editor_session_active = true;
+        editor_last_activity = System::GetNow();
+        size_t offset = 0;
+        BackingEditorWrite7(editor_session_id, response, sizeof(response),
+                            offset, 2);
+        BackingEditorWrite7(kBackingMaxSetBytes, response, sizeof(response),
+                            offset, 3);
+        response[offset++] = static_cast<uint8_t>(kEditorUploadChunkBytes);
+        BackingEditorWrite7(0x000fu, response, sizeof(response), offset, 2);
+        EditorQueueResponse(request, BackingEditorResult::Ok, response, offset);
+        return;
+    }
+
+    uint16_t token = 0;
+    if(!EditorReadToken(request, token))
+    {
+        EditorQueueResponse(request, BackingEditorResult::SessionExpired,
+                            NULL, 0);
+        return;
+    }
+    editor_last_activity = System::GetNow();
+    size_t offset = 2;
+
+    switch(static_cast<BackingEditorCommand>(request.command))
+    {
+        case BackingEditorCommand::Status:
+        {
+            if(request.payload_length != 2)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            const bool present = disk_status(0) == RES_OK;
+            const bool stopped
+                = transport.GetState() == BackingTransport::State::Stopped;
+            if(present && stopped
+               && !EditorCurrentSetInfo(revision, set_length))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Error,
+                                    NULL, 0);
+                return;
+            }
+            if(present && !stopped)
+            {
+                revision = active_set_revision;
+                set_length = static_cast<uint32_t>(set_json_length);
+            }
+            bool valid
+                = present && set_valid.load(std::memory_order_acquire)
+                  && revision == active_set_revision;
+            if(present && stopped && !valid)
+                valid = EditorParseCurrentSet(set_length);
+            response[response_length++] = EditorTransportState();
+            uint8_t flags = 0;
+            if(valid)
+                flags |= 1u;
+            if(present)
+                flags |= 2u;
+            if(editor_transaction_active.load(std::memory_order_acquire))
+                flags |= 8u;
+            flags |= 4u;
+            if(present && stopped && EditorBackupPresent())
+                flags |= 16u;
+            if(editor_upload_active.load(std::memory_order_acquire))
+                flags |= 32u;
+            response[response_length++] = flags;
+            BackingEditorWrite7(revision, response, sizeof(response),
+                                response_length, 5);
+            BackingEditorWrite7(set_length, response, sizeof(response),
+                                response_length, 3);
+            BackingEditorWrite7(kBackingMaxSetBytes, response,
+                                sizeof(response), response_length, 3);
+            EditorQueueResponse(request, BackingEditorResult::Ok, response,
+                                response_length);
+            return;
+        }
+        case BackingEditorCommand::ReadSet:
+        {
+            uint32_t requested_offset = 0;
+            uint32_t requested_length = 0;
+            if(transport.GetState() != BackingTransport::State::Stopped
+               || editor_upload_active.load(std::memory_order_acquire))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            if(request.payload_length != 6
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      requested_offset, 3)
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      requested_length, 1)
+               || requested_length == 0 || requested_length > 80
+               || !EditorCurrentSetInfo(revision, set_length)
+               || set_length > kBackingMaxSetBytes
+               || requested_offset >= set_length)
+            {
+                EditorQueueResponse(request, BackingEditorResult::NotFound,
+                                    NULL, 0);
+                return;
+            }
+            if(f_open(&set_file, "BACKING-TRACKS/set.json", FA_READ) != FR_OK)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Error,
+                                    NULL, 0);
+                return;
+            }
+            if(f_lseek(&set_file, requested_offset) != FR_OK)
+            {
+                f_close(&set_file);
+                EditorQueueResponse(request, BackingEditorResult::Error,
+                                    NULL, 0);
+                return;
+            }
+            const size_t amount
+                = (set_length - requested_offset) < requested_length
+                      ? set_length - requested_offset
+                      : requested_length;
+            UINT bytes_read = 0;
+            const bool read_ok
+                = f_read(&set_file, response + 11,
+                         static_cast<UINT>(amount), &bytes_read) == FR_OK
+                  && bytes_read == amount;
+            const bool close_ok = f_close(&set_file) == FR_OK;
+            if(!read_ok || !close_ok)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Error,
+                                    NULL, 0);
+                return;
+            }
+            BackingEditorWrite7(revision, response, sizeof(response),
+                                response_length, 5);
+            BackingEditorWrite7(set_length, response, sizeof(response),
+                                response_length, 3);
+            BackingEditorWrite7(requested_offset, response,
+                                sizeof(response), response_length, 3);
+            response_length += amount;
+            EditorQueueResponse(request, BackingEditorResult::Ok, response,
+                                response_length);
+            return;
+        }
+        case BackingEditorCommand::ListTracks:
+        {
+            uint32_t index = 0;
+            uint32_t chunk_offset = 0;
+            if(transport.GetState() != BackingTransport::State::Stopped
+               || editor_upload_active.load(std::memory_order_acquire))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            if(request.payload_length != 5
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset, index, 2)
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      chunk_offset, 1)
+               || chunk_offset > 127)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            if(index == 0 && chunk_offset == 0)
+                editor_track_cache_valid = false;
+            char path[kBackingMaxPath + 1] = {};
+            uint8_t path_length = 0;
+            uint32_t count = 0;
+            if(!EditorTrackAtIndex(index, count, path, path_length))
+            {
+                if(editor_track_cache_overflow)
+                {
+                    response[0] = 1;
+                    EditorQueueResponse(request,
+                                        BackingEditorResult::Unsupported,
+                                        response, 1);
+                }
+                else
+                    EditorQueueResponse(request, BackingEditorResult::Error,
+                                        NULL, 0);
+                return;
+            }
+            BackingEditorWrite7(count, response, sizeof(response),
+                                response_length, 2);
+            response[response_length++] = path_length;
+            response[response_length++] = static_cast<uint8_t>(chunk_offset);
+            if(path_length != 0 && chunk_offset < path_length)
+            {
+                const size_t amount
+                    = path_length - chunk_offset < 100
+                          ? path_length - chunk_offset
+                          : 100;
+                memcpy(response + response_length, path + chunk_offset,
+                       amount);
+                response_length += amount;
+            }
+            EditorQueueResponse(request, BackingEditorResult::Ok, response,
+                                response_length);
+            return;
+        }
+        case BackingEditorCommand::BeginSet:
+        {
+            uint32_t expected_revision = 0;
+            uint32_t expected_length = 0;
+            if(request.payload_length != 10
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      expected_revision, 5)
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      expected_length, 3)
+               || expected_length == 0
+               || expected_length > kBackingMaxSetBytes)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            if(editor_transaction_active.load(std::memory_order_acquire)
+               || EditorStorageBusy() || disk_status(0) != RES_OK)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            if(!EditorCurrentSetInfo(revision, set_length))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Error,
+                                    NULL, 0);
+                return;
+            }
+            if(revision != expected_revision)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Stale, NULL,
+                                    0);
+                return;
+            }
+            editor_base_revision = revision;
+            editor_expected_length = expected_length;
+            editor_received_length = 0;
+            editor_candidate_valid = false;
+            editor_candidate_json[0] = '\0';
+            editor_transaction_active.store(true, std::memory_order_release);
+            EditorQueueResponse(request, BackingEditorResult::Ok, NULL, 0);
+            return;
+        }
+        case BackingEditorCommand::WriteSet:
+        {
+            uint32_t write_offset = 0;
+            const size_t chunk_length = request.payload_length >= 6
+                                            ? request.payload_length - 5
+                                            : 0;
+            if(transport.GetState() != BackingTransport::State::Stopped)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            if(!editor_transaction_active.load(std::memory_order_acquire)
+               || request.payload_length < 6
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      write_offset, 3)
+               || write_offset != editor_received_length
+               || chunk_length > 80
+               || chunk_length > editor_expected_length - editor_received_length)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            memcpy(editor_candidate_json + editor_received_length,
+                   request.payload + offset, chunk_length);
+            editor_received_length += chunk_length;
+            editor_candidate_valid = false;
+            EditorQueueResponse(request, BackingEditorResult::Ok, NULL, 0);
+            return;
+        }
+        case BackingEditorCommand::ValidateSet:
+        {
+            if(request.payload_length != 2
+               || !editor_transaction_active.load(std::memory_order_acquire)
+               || editor_received_length != editor_expected_length
+               || EditorStorageBusy() || disk_status(0) != RES_OK)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            editor_candidate_json[editor_expected_length] = '\0';
+            if(!ParseBackingSet(editor_candidate_json, editor_expected_length,
+                                editor_candidate_set))
+            {
+                response[0] = 127;
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    response, 1);
+                return;
+            }
+            if(!PreflightSet(editor_candidate_set))
+            {
+                response[0] = failed_song.load(std::memory_order_acquire) < 0
+                                  ? 127
+                                  : static_cast<uint8_t>(
+                                        failed_song.load(
+                                            std::memory_order_acquire));
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    response, 1);
+                return;
+            }
+            editor_candidate_valid = true;
+            EditorQueueResponse(request, BackingEditorResult::Ok, NULL, 0);
+            return;
+        }
+        case BackingEditorCommand::CommitSet:
+        {
+            if(request.payload_length != 2
+               || !editor_transaction_active.load(std::memory_order_acquire)
+               || !editor_candidate_valid)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            if(EditorStorageBusy() || disk_status(0) != RES_OK)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            EditorCommitGuard commit_guard;
+            if(!commit_guard.Acquire())
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            if(!EditorCurrentSetInfo(revision, set_length))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Error,
+                                    NULL, 0);
+                return;
+            }
+            if(revision != editor_base_revision)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Stale, NULL,
+                                    0);
+                return;
+            }
+            if(!ParseBackingSet(editor_candidate_json,
+                                editor_expected_length,
+                                editor_candidate_set)
+               || !PreflightSet(editor_candidate_set))
+            {
+                editor_candidate_valid = false;
+                response[0] = failed_song.load(std::memory_order_acquire) < 0
+                                  ? 127
+                                  : static_cast<uint8_t>(
+                                        failed_song.load(
+                                            std::memory_order_acquire));
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    response, 1);
+                return;
+            }
+
+            const SetSaveResult save_result
+                = SaveSetJson(editor_candidate_json, editor_expected_length);
+            if(save_result != SetSaveResult::Success)
+            {
+                if(save_result == SetSaveResult::CommitUncertain)
+                {
+                    set_valid.store(false, std::memory_order_release);
+                    bpm_set_generation.fetch_add(1, std::memory_order_acq_rel);
+                    PublishSelectedSong(-1, true);
+                    storage_error.store(true, std::memory_order_release);
+                    response[0] = 1;
+                    EditorQueueResponse(request, BackingEditorResult::Error,
+                                        response, 1);
+                }
+                else if(EditorBackupPresent())
+                {
+                    response[0] = 2;
+                    EditorQueueResponse(request, BackingEditorResult::Error,
+                                        response, 1);
+                }
+                else
+                    EditorQueueResponse(request, BackingEditorResult::Error,
+                                        NULL, 0);
+                return;
+            }
+
+            set_valid.store(false, std::memory_order_release);
+            PublishSelectedSong(-1, true);
+            CloseWave();
+            playback_ring.Reset();
+            memcpy(set_json, editor_candidate_json, editor_expected_length);
+            set_json[editor_expected_length] = '\0';
+            set_json_length = editor_expected_length;
+            backing_set = editor_candidate_set;
+            active_set_revision = BackingEditorCrc32(
+                reinterpret_cast<const uint8_t *>(set_json), set_json_length);
+            bpm_set_generation.fetch_add(1, std::memory_order_acq_rel);
+            failed_song.store(-1, std::memory_order_release);
+            reload_set_request.store(false, std::memory_order_release);
+            PublishSelectedSong(0, true);
+            set_valid.store(true, std::memory_order_release);
+            storage_error.store(false, std::memory_order_release);
+            EditorCancelTransaction();
+            EditorQueueResponse(request, BackingEditorResult::Ok, NULL, 0);
+            return;
+        }
+        case BackingEditorCommand::UploadBegin:
+        {
+            uint32_t file_size = 0;
+            uint32_t file_crc = 0;
+            if(request.payload_length < 13
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      file_size, 5)
+               || !BackingEditorRead7(request.payload,
+                                      request.payload_length, offset,
+                                      file_crc, 5)
+               || offset >= request.payload_length)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            const size_t name_length = request.payload[offset++];
+            if(name_length == 0 || name_length > kEditorUploadNameMax
+               || request.payload_length != offset + name_length
+               || file_size < 44 || file_size > kEditorMaxUploadBytes)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            char name[kEditorUploadNameMax + 1] = {};
+            memcpy(name, request.payload + offset, name_length);
+            name[name_length] = '\0';
+            if(!EditorUploadIsSafeName(name, name_length))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            if(editor_transaction_active.load(std::memory_order_acquire)
+               || EditorStorageBusy() || disk_status(0) != RES_OK)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            static const char relative_prefix[] = "TRACKS/";
+            const size_t relative_length
+                = sizeof(relative_prefix) - 1 + name_length;
+            memcpy(editor_upload_path, kBackingDirectory,
+                   sizeof(kBackingDirectory) - 1);
+            memcpy(editor_upload_path + sizeof(kBackingDirectory) - 1,
+                   relative_prefix, sizeof(relative_prefix) - 1);
+            memcpy(editor_upload_path + sizeof(kBackingDirectory) - 1
+                       + sizeof(relative_prefix) - 1,
+                   name, name_length);
+            editor_upload_path[sizeof(kBackingDirectory) - 1
+                               + relative_length]
+                = '\0';
+
+            bool destination_exists = false;
+            if(!EditorCheckFinalFileExists(editor_upload_path,
+                                           destination_exists))
+            {
+                EditorQueueResponse(request, BackingEditorResult::UploadError,
+                                    NULL, 0);
+                return;
+            }
+            if(destination_exists)
+            {
+                EditorQueueResponse(request, BackingEditorResult::FileExists,
+                                    NULL, 0);
+                return;
+            }
+            if(!EditorEnsureTrackDirectory())
+            {
+                EditorQueueResponse(request, BackingEditorResult::UploadError,
+                                    NULL, 0);
+                return;
+            }
+            const FRESULT stale_file = f_unlink(kEditorUploadTemporary);
+            if(stale_file != FR_OK && stale_file != FR_NO_FILE)
+            {
+                EditorQueueResponse(request, BackingEditorResult::UploadError,
+                                    NULL, 0);
+                return;
+            }
+            const bool stale_removed = stale_file == FR_OK;
+            if(f_open(&editor_upload_file, kEditorUploadTemporary,
+                      FA_WRITE | FA_CREATE_ALWAYS)
+               != FR_OK)
+            {
+                EditorQueueResponse(request, BackingEditorResult::UploadError,
+                                    NULL, 0);
+                return;
+            }
+            editor_upload_file_open = true;
+            editor_upload_expected_size = file_size;
+            editor_upload_expected_crc = file_crc;
+            editor_upload_received = 0;
+            editor_upload_active.store(true, std::memory_order_release);
+            response[response_length++] = stale_removed ? 1u : 0u;
+            EditorQueueResponse(request, BackingEditorResult::Ok, response,
+                                response_length);
+            return;
+        }
+        case BackingEditorCommand::UploadData:
+        {
+            uint32_t write_offset = 0;
+            if(request.payload_length < 9
+               || !editor_upload_active.load(std::memory_order_acquire))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            if(transport.GetState() != BackingTransport::State::Stopped
+               || close_file_request.load(std::memory_order_acquire))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Busy, NULL,
+                                    0);
+                return;
+            }
+            if(!BackingEditorRead7(request.payload, request.payload_length,
+                                   offset, write_offset, 4)
+               || offset >= request.payload_length)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            const size_t chunk_length = request.payload[offset++];
+            if(chunk_length == 0 || chunk_length > kEditorUploadChunkBytes
+               || write_offset != editor_upload_received
+               || chunk_length
+                      > editor_upload_expected_size - editor_upload_received
+               || !BackingEditorUnpackBytes(
+                   request.payload + offset, request.payload_length - offset,
+                   editor_upload_bytes, sizeof(editor_upload_bytes),
+                   chunk_length))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            UINT bytes_written = 0;
+            if(f_write(&editor_upload_file, editor_upload_bytes,
+                       static_cast<UINT>(chunk_length), &bytes_written)
+                   != FR_OK
+               || bytes_written != chunk_length)
+            {
+                EditorCancelUpload(true);
+                EditorQueueResponse(request, BackingEditorResult::UploadError,
+                                    NULL, 0);
+                return;
+            }
+            editor_upload_received
+                += static_cast<uint32_t>(chunk_length);
+            BackingEditorWrite7(editor_upload_received, response,
+                                sizeof(response), response_length, 4);
+            EditorQueueResponse(request, BackingEditorResult::Ok, response,
+                                response_length);
+            return;
+        }
+        case BackingEditorCommand::UploadCommit:
+        {
+            if(request.payload_length != 2
+               || !editor_upload_active.load(std::memory_order_acquire))
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            uint8_t detail = 0;
+            const BackingEditorResult result = EditorFinishUpload(detail);
+            if(result == BackingEditorResult::Ok)
+                storage_error.store(false, std::memory_order_release);
+            else if(result == BackingEditorResult::UploadError)
+                storage_error.store(true, std::memory_order_release);
+            if(detail != 0)
+            {
+                response[0] = detail;
+                EditorQueueResponse(request, result, response, 1);
+            }
+            else
+                EditorQueueResponse(request, result, NULL, 0);
+            return;
+        }
+        case BackingEditorCommand::UploadCancel:
+            if(request.payload_length != 2)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            EditorQueueResponse(
+                request,
+                EditorCancelUpload(true) ? BackingEditorResult::Ok
+                                         : BackingEditorResult::UploadError,
+                NULL, 0);
+            return;
+        case BackingEditorCommand::Cancel:
+            if(request.payload_length != 2)
+            {
+                EditorQueueResponse(request, BackingEditorResult::Invalid,
+                                    NULL, 0);
+                return;
+            }
+            EditorCancelTransaction();
+            EditorQueueResponse(request, BackingEditorResult::Ok, NULL, 0);
+            return;
+        case BackingEditorCommand::Hello:
+            break;
+    }
+    EditorQueueResponse(request, BackingEditorResult::Unsupported, NULL, 0);
+}
+
+static void ServiceEditorProtocol()
+{
+    usb_midi.Listen();
+    if(editor_tx_pending)
+    {
+        if(usb_midi_tx_lock.test_and_set(std::memory_order_acquire))
+            return;
+        usb_midi.SendMessage(editor_tx_buffer, editor_tx_length);
+        usb_midi_tx_lock.clear(std::memory_order_release);
+        editor_tx_pending = false;
+    }
+    if(editor_session_active
+       && System::GetNow() - editor_last_activity >= 30000u)
+    {
+        EditorCancelTransaction();
+        EditorCancelUpload(disk_status(0) == RES_OK);
+        editor_session_active = false;
+    }
+    if(!usb_midi.HasEvents())
+        return;
+
+    const MidiEvent event = usb_midi.PopEvent();
+    if(event.type != SystemCommon || event.sc_type != SystemExclusive)
+        return;
+    BackingEditorFrame request = {};
+    if(!DecodeBackingEditorFrame(event.sysex_data,
+                                 event.sysex_message_len, request)
+       || request.command >= kBackingEditorResponseBit)
+        return;
+    EditorHandleRequest(request);
 }
 
 static bool ReadWaveChunk()
@@ -980,6 +2257,22 @@ static void PublishBpmFeedback(uint8_t cue = 0)
 
 static void PollControls()
 {
+    if(editor_committing.load(std::memory_order_acquire)
+       || editor_upload_active.load(std::memory_order_acquire))
+    {
+        for(int encoder = 0; encoder < 6; ++encoder)
+            hardware.enc[encoder].Increment();
+        for(int key = 0; key < kKeyCount; ++key)
+            previous_keys[key] = hardware.button_sr.State(kWhiteKeys[key]);
+        previous_play
+            = hardware.button_sr.State(static_cast<int>(Hardware::SwId::KEY_27));
+        previous_stop
+            = hardware.button_sr.State(static_cast<int>(Hardware::SwId::KEY_28));
+        previous_midi_toggle_key = hardware.button_sr.State(kMidiClockToggleKey);
+        previous_advance_toggle_key
+            = hardware.button_sr.State(kAdvanceToggleKey);
+        return;
+    }
     const BackingTransport::State state = transport.GetState();
     const bool stopped = state == BackingTransport::State::Stopped;
     const bool shift_down
@@ -1030,7 +2323,9 @@ static void PollControls()
           && static_cast<size_t>(current_song) < backing_set.count;
     BackingBpmEditorInput editor_input = {};
     editor_input.shift_down = shift_down;
-    editor_input.stopped = stopped;
+    editor_input.stopped
+        = stopped
+          && !editor_transaction_active.load(std::memory_order_acquire);
     editor_input.valid_entry = valid_entry;
     editor_input.clean_entry_chord = !midi_key_down && !advance_key_down;
     for(size_t selector = 0; selector < 5; ++selector)
@@ -1153,7 +2448,9 @@ static void PollControls()
     if(ambiguous_shortcut)
         previous_advance_toggle_key = advance_key_down;
     else if(BackingMidiToggleOnPress(shift_down, advance_key_down,
-                                     valid_advance_entry && stopped,
+                                     valid_advance_entry && stopped
+                                         && !editor_transaction_active.load(
+                                             std::memory_order_acquire),
                                      previous_advance_toggle_key))
     {
         const BackingAdvance current = static_cast<BackingAdvance>(
@@ -1239,6 +2536,7 @@ static void AudioCallback(AudioHandle::InputBuffer input,
                           AudioHandle::OutputBuffer output,
                           size_t size)
 {
+    audio_set_readers.fetch_add(1, std::memory_order_acq_rel);
     ++audio_ticks;
     hardware.ProcessAllControls();
     SyncMidiEntry();
@@ -1352,6 +2650,7 @@ static void AudioCallback(AudioHandle::InputBuffer input,
            || mixed.main_right == 1.f || mixed.main_right == -1.f)
             clipping.store(true, std::memory_order_relaxed);
     }
+    audio_set_readers.fetch_sub(1, std::memory_order_release);
 }
 
 static void UpdateLeds()
@@ -1561,6 +2860,7 @@ static void MainLoop()
         IWDG1->KR = 0x0000AAAA;
     }
     ServiceCardPresence();
+    ServiceEditorProtocol();
     ServiceSetReload();
     ServiceAdvanceEdit();
     ServicePlayback();

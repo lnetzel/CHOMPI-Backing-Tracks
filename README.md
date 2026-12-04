@@ -4,7 +4,7 @@
 
 The repository retains history from CHOMPI-Pipes, starting at `1e2bc676184d5ddb5330bc844c5471b1e372bbe8`. The original CHOMPI-Pipes checkout is the hardware and build reference and is not modified by this project.
 
-**Status:** experimental. The firmware builds and host tests pass, but no on-device audio-routing, SD-stall, MIDI-jitter, receiver, or soak test has been completed. Do not treat a successful build as stage-readiness evidence.
+**Status:** experimental. The firmware builds and host tests pass, but the web editor's USB MIDI/SysEx transactions and recovery have not been exercised on CHOMPI; audio routing, SD stalls, MIDI jitter, receiver behavior, upload throughput, and soak testing remain hardware gates. Do not treat a successful build as stage-readiness evidence.
 
 ## Controls
 
@@ -85,9 +85,21 @@ The set supports 1-30 ordered entries, 127-byte relative paths, and a 16 KiB fil
 
 No automatic playback occurs at boot. The first song is selected and waits for Play. Aux monitoring remains active if the card or set is missing, during transport stops/pauses, and on file errors. After card removal or replacement, press Play while stopped to reload the set and settings; this does not start playback. Press Play again to start the selected song.
 
+## Web Editor
+
+The static [`web/`](web) app edits ordered sets over USB MIDI SysEx without
+removing the SD card. Serve it over HTTPS (or localhost) and allow MIDI/SysEx
+access once; the page then detects CHOMPI when it is plugged in and reconnects
+automatically. Manual port selection remains available as a fallback. Set
+drafts remain in the browser until explicitly applied. The editor browses WAVs
+under `BACKING-TRACKS/TRACKS/`, including subfolders, and streams local WAVs
+up to 64 MiB without overwriting an existing name. Hardware transfer
+throughput is not yet measured. See the [web editor guide](docs/web-editor.md)
+for transfer limits, connection, recovery, and hosting instructions.
+
 ## MIDI
 
-The physical DIN output sends MIDI Start at the first downbeat, 24-PPQN Clock while the timeline runs (including after pause), Stop on pause/stop/end, and Continue at a quantized resume boundary. Disabling output sends one Stop for an established session and suppresses later messages without affecting audio or click. Enabling during playback restarts the receiver at the next bar downbeat. A live override lasts for the selected set entry and is not saved. USB MIDI on the external port is supported alongside DIN; MIDI input and Song Position Pointer are not implemented. See [midi.md](midi.md) for receiver and pause behavior.
+The physical DIN output sends MIDI Start at the first downbeat, 24-PPQN Clock while the timeline runs (including after pause), Stop on pause/stop/end, and Continue at a quantized resume boundary. Disabling output sends one Stop for an established session and suppresses later messages without affecting audio or click. Enabling during playback restarts the receiver at the next bar downbeat. A live override lasts for the selected set entry and is not saved. USB MIDI on the external port is supported alongside DIN and carries the web editor's SysEx protocol; musical MIDI input control and Song Position Pointer are not implemented. See [midi.md](midi.md) for receiver and pause behavior.
 
 ## Build and Tests
 

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#181a1b">
+    <title>CHOMPI Backing Tracks Editor</title>
+    <link rel="stylesheet" href="./style.css?v=3">
+    <script type="module" src="./app.js?v=6"></script>
+  </head>
+  <body>
+    <main>
+      <header class="page-header">
+        <p class="eyebrow">CHOMPI · BACKING TRACKS</p>
+        <h1>Live set editor</h1>
+        <p>Connect directly over USB MIDI. Your set and track files stay on this computer and the device.</p>
+      </header>
+
+      <section class="panel" aria-labelledby="connection-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">DEVICE CONNECTION</p>
+            <h2 id="connection-title">Connect to CHOMPI</h2>
+          </div>
+          <span id="connection-status" class="status-pill" role="status">Not connected</span>
+        </div>
+        <p class="notice">Use a desktop Chromium-based browser over HTTPS (or localhost). Allow MIDI access with SysEx when prompted.</p>
+        <div class="connect-actions">
+          <button id="request-midi" type="button">Connect to CHOMPI</button>
+          <button id="disconnect-midi" class="secondary-button" type="button" disabled>Disconnect</button>
+          <button id="refresh-device" class="secondary-button" type="button" disabled>Refresh set</button>
+        </div>
+        <details class="manual-connection">
+          <summary>Choose MIDI ports manually</summary>
+          <div class="manual-port-controls">
+            <label>
+              MIDI input
+              <select id="midi-input" disabled>
+                <option value="">Select input</option>
+              </select>
+            </label>
+            <label>
+              MIDI output
+              <select id="midi-output" disabled>
+                <option value="">Select output</option>
+              </select>
+            </label>
+            <button id="connect-device" class="secondary-button" type="button" disabled>Connect selected ports</button>
+          </div>
+        </details>
+        <p id="device-message" class="message" aria-live="polite"></p>
+        <div id="device-status" class="device-status" hidden></div>
+      </section>
+
+      <section class="panel editor-panel" aria-labelledby="set-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">ORDERED SET</p>
+            <h2 id="set-title">Tracks</h2>
+          </div>
+          <span id="set-summary" class="muted">Connect to load the device set</span>
+        </div>
+        <div class="editor-layout">
+          <div class="track-column">
+            <ol id="track-list" class="track-list" aria-label="Ordered tracks"></ol>
+            <div class="button-row">
+              <button id="add-track" class="secondary-button" type="button">Add track</button>
+              <button id="remove-track" class="secondary-button danger-button" type="button">Remove</button>
+            </div>
+          </div>
+          <form id="track-form" class="track-form">
+            <div class="form-heading">
+              <div>
+                <p class="eyebrow">SELECTED TRACK</p>
+                <h3 id="selected-track-title">No track selected</h3>
+              </div>
+              <div class="button-row compact">
+                <button id="move-up" class="icon-button" type="button" aria-label="Move track up" title="Move up">↑</button>
+                <button id="move-down" class="icon-button" type="button" aria-label="Move track down" title="Move down">↓</button>
+              </div>
+            </div>
+            <label>
+              Browse WAV files on the SD card
+              <select id="sd-wave-file" name="sd-wave-file">
+                <option value="">Connect to browse the SD card</option>
+              </select>
+              <span class="help-text">Lists supported paths under BACKING-TRACKS/TRACKS/, including subfolders.</span>
+            </label>
+            <label>
+              WAV path
+              <input id="track-file" name="file" type="text" maxlength="127" autocomplete="off" placeholder="TRACKS/example.wav">
+              <span class="help-text">Or enter a relative TRACKS/ path manually.</span>
+            </label>
+            <div class="upload-panel">
+              <label for="local-wav">Upload a WAV from this computer
+                <input id="local-wav" type="file" accept=".wav,audio/wav">
+              </label>
+              <div class="button-row compact">
+                <button id="upload-wav" class="secondary-button" type="button" disabled>Upload to SD card</button>
+                <button id="cancel-upload" class="danger-button" type="button" disabled>Cancel upload</button>
+              </div>
+              <progress id="upload-progress" max="1" value="0" hidden></progress>
+              <p id="upload-message" class="message" aria-live="polite"></p>
+              <span class="help-text">Maximum 64 MiB. Only validated WAVs are promoted; existing files are never overwritten.</span>
+            </div>
+            <div class="form-grid">
+              <label>
+                BPM
+                <input id="track-bpm" name="bpm" type="text" inputmode="decimal" maxlength="63" placeholder="120">
+              </label>
+              <fieldset>
+                <legend>Meter</legend>
+                <div class="meter-fields">
+                  <label>
+                    <span class="visually-hidden">Meter numerator</span>
+                    <select id="meter-numerator" name="meter-numerator"></select>
+                  </label>
+                  <span aria-hidden="true">/</span>
+                  <label>
+                    <span class="visually-hidden">Meter denominator</span>
+                    <select id="meter-denominator" name="meter-denominator">
+                      <option value="4">4</option>
+                      <option value="8">8</option>
+                    </select>
+                  </label>
+                </div>
+              </fieldset>
+            </div>
+            <div class="form-grid">
+              <label>
+                First downbeat (ms)
+                <input id="first-downbeat" name="first-downbeat" type="number" min="0" max="4294967295" step="1">
+              </label>
+              <label>
+                Advance
+                <select id="advance" name="advance">
+                  <option value="wait">Wait</option>
+                  <option value="auto">Auto</option>
+                  <option value="loop">Loop</option>
+                </select>
+              </label>
+            </div>
+            <label class="checkbox-label">
+              <input id="midi-clock" name="midi-clock" type="checkbox">
+              Send MIDI clock for this track
+            </label>
+          </form>
+        </div>
+        <div id="validation-errors" class="validation-errors" role="alert" hidden></div>
+        <div class="editor-footer">
+          <p id="draft-message" class="message" aria-live="polite"></p>
+          <div class="button-row">
+            <button id="export-draft" class="secondary-button" type="button" disabled>Download draft JSON</button>
+            <button id="save-set" type="button" disabled>Validate and apply</button>
+          </div>
+        </div>
+        <div id="conflict-actions" class="conflict-actions" hidden>
+          <p>The on-device set changed after this draft was loaded. Keep the draft and choose how to resolve the conflict.</p>
+          <div class="button-row">
+            <button id="reload-device" class="secondary-button" type="button">Reload device set</button>
+            <button id="overwrite-device" class="danger-button" type="button">Apply this draft over the newer set</button>
+          </div>
+        </div>
+        <p class="upload-note">WAVs can be selected from the SD card or streamed from this computer (max 64 MiB). Files are validated before promotion and existing names are never overwritten. Real-device transfer speed still needs measurement.</p>
+      </section>
+      <footer>
+        <p>No account, server-side set upload, or telemetry. Keep a backup of your SD card before applying changes.</p>
+      </footer>
+    </main>
+  </body>
+</html>

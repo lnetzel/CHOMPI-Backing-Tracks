@@ -7,10 +7,21 @@ bool MidiParser::Parse(uint8_t byte, MidiEvent* event_out)
     // reset parser when status byte is received
     bool did_parse = false;
 
-    if((byte & kStatusByteMask) && pstate_ != ParserSysEx)
+    if(pstate_ == ParserSysEx && byte >= 0xf8)
     {
-        pstate_ = ParserEmpty;
+        if(event_out != nullptr)
+        {
+            MidiEvent realtime = incoming_message_;
+            realtime.type = SystemRealTime;
+            realtime.srt_type
+                = static_cast<SystemRealTimeType>(byte & kSystemRealTimeMask);
+            *event_out = realtime;
+        }
+        return true;
     }
+    if((byte & kStatusByteMask)
+       && (pstate_ != ParserSysEx || byte != 0xf7))
+        pstate_ = ParserEmpty;
     switch(pstate_)
     {
         case ParserEmpty:
